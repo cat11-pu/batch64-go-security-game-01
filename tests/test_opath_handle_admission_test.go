@@ -22,7 +22,7 @@ func putNode(t *testing.T, a *impl.OpathHandleAdmission, node impl.Node) {
 func plantTree(t *testing.T, a *impl.OpathHandleAdmission) {
 	t.Helper()
 	putNode(t, a, impl.Node{Path: "/a", Inode: 1, Dir: true, Perm: impl.Perm{Execute: true}, Owner: "root"})
-	putNode(t, a, impl.Node{Path: "/a/b", Inode: 2, Dir: true, Perm: impl.Perm{Read: true, Execute: true}, Owner: "alice"})
+	putNode(t, a, impl.Node{Path: "/a/b", Inode: 2, Dir: true, Perm: impl.Perm{Read: true, Write: true, Execute: true}, Owner: "alice"})
 	putNode(t, a, impl.Node{Path: "/a/b/file", Inode: 10, Perm: impl.Perm{Read: true, Write: true, Execute: true}, Owner: "alice"})
 	putNode(t, a, impl.Node{Path: "/a/b/secret", Inode: 15, Owner: "alice"})
 	putNode(t, a, impl.Node{Path: "/a/noread", Inode: 3, Dir: true, Perm: impl.Perm{Execute: true}, Owner: "alice"})
@@ -314,7 +314,7 @@ func TestConcurrentReplaceAndDerivedOperation(t *testing.T) {
 	plantTree(t, a)
 	handle := openHandle(t, a, "/a/b/file")
 	const workers = 16
-	results := make(chan error, workers)
+	results := make(chan error, workers+1)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
