@@ -1,12 +1,13 @@
 package task
 
 import (
+	"encoding/json"
 	"errors"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
-
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while normalising accounts, fetching discovery documents
 // and locking the single issuer of a subject.
@@ -97,11 +98,44 @@ type WebfingerIssuerLock struct {
 	fetcher Fetcher
 	now     time.Time
 	mu      sync.Mutex
+	allowed map[string]struct{}
+	cache   map[string]IssuerLock
+	revoked map[string]struct{}
+	flights map[string]*resolveFlight
+	stats   WebfingerStats
+}
+
+type resolveFlight struct {
+	done chan struct{}
+	lock IssuerLock
+	err  error
+}
+
+type snapshotFormat struct {
+	Version int                   `json:"version"`
+	Locks   map[string]IssuerLock `json:"locks"`
+	Revoked map[string]struct{}   `json:"revoked"`
+	Stats   WebfingerStats        `json:"stats"`
 }
 
 // NewWebfingerIssuerLock builds an empty lock table around the given fetcher.
 func NewWebfingerIssuerLock(cfg IssuerLockConfig, fetcher Fetcher) *WebfingerIssuerLock {
-	return &WebfingerIssuerLock{cfg: cfg, fetcher: fetcher}
+	w := &WebfingerIssuerLock{
+		cfg:     cfg,
+		fetcher: fetcher,
+		allowed: make(map[string]struct{}),
+		cache:   make(map[string]IssuerLock),
+		revoked: make(map[string]struct{}),
+		flights: make(map[string]*resolveFlight),
+	}
+	for _, host := range cfg.AllowedHosts {
+		normalized, err := w.NormalizeHost(host)
+		if err != nil {
+			continue
+		}
+		w.allowed[normalized] = struct{}{}
+	}
+	return w
 }
 
 // Config returns the configuration the module was built with.
@@ -111,53 +145,324 @@ func (w *WebfingerIssuerLock) Config() IssuerLockConfig {
 
 // SetNow moves the module clock used for cache expiry.
 func (w *WebfingerIssuerLock) SetNow(now time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.now = now
 }
 
 // NormalizeHost lowercases a host, drops the trailing dot and folds full-width
 // characters to their half-width form.
 func (w *WebfingerIssuerLock) NormalizeHost(host string) (string, error) {
-	return "", errNotImplemented
+	host = foldFullWidth(host)
+	host = strings.ToLower(strings.TrimSpace(host))
+	host = strings.TrimSuffix(host, ".")
+	if !validHost(host) {
+		return "", ErrInvalidRequest
+	}
+	return host, nil
 }
 
 // NormalizeAccount normalises the host part of an account and keeps the local
 // part untouched.
 func (w *WebfingerIssuerLock) NormalizeAccount(account string) (string, error) {
-	return "", errNotImplemented
+	account = strings.TrimSpace(account)
+	if account == "" || strings.Count(account, "@") != 1 {
+		return "", ErrInvalidRequest
+	}
+	local, host, ok := strings.Cut(account, "@")
+	if !ok || local == "" || host == "" || hasWhitespace(local) || hasWhitespace(host) {
+		return "", ErrInvalidRequest
+	}
+	normalizedHost, err := w.NormalizeHost(host)
+	if err != nil {
+		return "", err
+	}
+	return local + "@" + normalizedHost, nil
 }
 
 // HostAllowed reports whether the normalised host appears on the allowlist.
 func (w *WebfingerIssuerLock) HostAllowed(host string) bool {
-	return false
+	normalized, err := w.NormalizeHost(host)
+	if err != nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.allowed[normalized]
+	return ok
 }
 
 // Resolve fetches the discovery document for one account, filters its links
 // and locks the single remaining issuer.
 func (w *WebfingerIssuerLock) Resolve(account string) (IssuerLock, error) {
-	return IssuerLock{}, errNotImplemented
+	normalized, err := w.NormalizeAccount(account)
+	if err != nil {
+		w.countReject()
+		return IssuerLock{}, err
+	}
+
+	w.mu.Lock()
+	if lock, ok := w.cache[normalized]; ok && !w.now.After(lock.ExpiresAt) {
+		w.stats.CacheHits++
+		w.mu.Unlock()
+		return lock, nil
+	} else if ok {
+		delete(w.cache, normalized)
+	}
+	if flight, ok := w.flights[normalized]; ok {
+		w.mu.Unlock()
+		<-flight.done
+		return flight.lock, flight.err
+	}
+	flight := &resolveFlight{done: make(chan struct{})}
+	w.flights[normalized] = flight
+	w.mu.Unlock()
+
+	lock, resolveErr := w.resolveDocument(normalized)
+
+	w.mu.Lock()
+	delete(w.flights, normalized)
+	if resolveErr == nil {
+		w.cache[normalized] = lock
+		w.stats.Locks++
+	} else {
+		w.stats.Rejects++
+	}
+	flight.lock = lock
+	flight.err = resolveErr
+	close(flight.done)
+	w.mu.Unlock()
+
+	return lock, resolveErr
 }
 
 // Lookup returns the unexpired lock of one account.
 func (w *WebfingerIssuerLock) Lookup(account string) (IssuerLock, bool) {
-	return IssuerLock{}, false
+	normalized, err := w.NormalizeAccount(account)
+	if err != nil {
+		return IssuerLock{}, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	lock, ok := w.cache[normalized]
+	if !ok {
+		return IssuerLock{}, false
+	}
+	if w.now.After(lock.ExpiresAt) {
+		delete(w.cache, normalized)
+		return IssuerLock{}, false
+	}
+	return lock, true
 }
 
 // Invalidate drops the cached lock of one account.
 func (w *WebfingerIssuerLock) Invalidate(account string) error {
-	return errNotImplemented
+	normalized, err := w.NormalizeAccount(account)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.revoked[normalized]; ok {
+		return ErrCacheMiss
+	}
+	if _, ok := w.cache[normalized]; !ok {
+		return ErrCacheMiss
+	}
+	delete(w.cache, normalized)
+	w.revoked[normalized] = struct{}{}
+	return nil
 }
 
 // Stats reports fetches, cache hits, rejections and locks.
 func (w *WebfingerIssuerLock) Stats() WebfingerStats {
-	return WebfingerStats{}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stats
 }
 
 // Snapshot serialises the cache, locks and counters.
 func (w *WebfingerIssuerLock) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	locks := make(map[string]IssuerLock, len(w.cache))
+	for key, lock := range w.cache {
+		locks[key] = lock
+	}
+	revoked := make(map[string]struct{}, len(w.revoked))
+	for key := range w.revoked {
+		revoked[key] = struct{}{}
+	}
+	return json.Marshal(snapshotFormat{Version: 1, Locks: locks, Revoked: revoked, Stats: w.stats})
 }
 
 // Restore replaces the cache, locks and counters from a snapshot.
 func (w *WebfingerIssuerLock) Restore(data []byte) error {
-	return errNotImplemented
+	var state snapshotFormat
+	if len(data) == 0 {
+		return ErrBadState
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return ErrBadState
+	}
+	if state.Version != 1 || state.Locks == nil || state.Revoked == nil {
+		return ErrBadState
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.cache = state.Locks
+	w.revoked = state.Revoked
+	w.stats = state.Stats
+	return nil
+}
+
+func (w *WebfingerIssuerLock) resolveDocument(account string) (IssuerLock, error) {
+	_, host, _ := strings.Cut(account, "@")
+
+	w.mu.Lock()
+	_, allowed := w.allowed[host]
+	w.mu.Unlock()
+	if !allowed {
+		return IssuerLock{}, ErrHostNotAllowed
+	}
+
+	req := FetchRequest{
+		Host:    host,
+		Account: account,
+		URL:     "https://" + host + "/.well-known/webfinger?resource=" + url.QueryEscape("acct:"+account),
+	}
+
+	w.mu.Lock()
+	w.stats.Fetches++
+	w.mu.Unlock()
+	resp, err := w.fetcher.Fetch(req)
+	if err != nil {
+		return IssuerLock{}, ErrFetchFailed
+	}
+
+	if err := w.validateRedirects(resp); err != nil {
+		return IssuerLock{}, err
+	}
+
+	document := resp.Document
+	if w.cfg.MaxLinks > 0 && len(document.Links) > w.cfg.MaxLinks {
+		return IssuerLock{}, ErrLinkBudget
+	}
+
+	expectedSubject := "acct:" + account
+	if document.Subject != expectedSubject {
+		return IssuerLock{}, ErrSubjectMismatch
+	}
+
+	matches := make([]DiscoveryLink, 0, len(document.Links))
+	for _, link := range document.Links {
+		if link.Rel != w.cfg.RequiredRel {
+			continue
+		}
+		target, parseErr := url.Parse(link.Href)
+		if parseErr != nil || target.Scheme != "https" || !w.HostAllowed(target.Hostname()) {
+			continue
+		}
+		matches = append(matches, link)
+	}
+
+	if len(matches) == 0 {
+		return IssuerLock{}, ErrNoIssuer
+	}
+	if len(matches) > 1 {
+		return IssuerLock{}, ErrMultipleIssuers
+	}
+
+	now := w.currentTime()
+	return IssuerLock{
+		Account:   account,
+		Subject:   document.Subject,
+		Issuer:    matches[0].Href,
+		Host:      host,
+		LockedAt:  now,
+		ExpiresAt: now.Add(w.cfg.CacheTTL),
+	}, nil
+}
+
+func (w *WebfingerIssuerLock) validateRedirects(resp FetchResponse) error {
+	if len(resp.Redirects) > w.cfg.MaxRedirects {
+		return ErrRedirectEscaped
+	}
+	for _, hop := range resp.Redirects {
+		if err := w.checkURLHost(hop); err != nil {
+			return err
+		}
+	}
+	if resp.FinalURL != "" {
+		if err := w.checkURLHost(resp.FinalURL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *WebfingerIssuerLock) checkURLHost(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" || !w.HostAllowed(parsed.Hostname()) {
+		return ErrRedirectEscaped
+	}
+	return nil
+}
+
+func (w *WebfingerIssuerLock) currentTime() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.now
+}
+
+func (w *WebfingerIssuerLock) countReject() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.stats.Rejects++
+}
+
+func hasWhitespace(value string) bool {
+	for _, r := range value {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
+			return true
+		}
+	}
+	return false
+}
+
+func validHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return false
+		}
+		for _, r := range label {
+			switch {
+			case r >= 'a' && r <= 'z':
+			case r >= '0' && r <= '9':
+			case r == '-':
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func foldFullWidth(value string) string {
+	var builder strings.Builder
+	builder.Grow(len(value))
+	for _, r := range value {
+		switch {
+		case r == '\u3000':
+			builder.WriteRune(' ')
+		case r >= '\uFF01' && r <= '\uFF5E':
+			builder.WriteRune(r - 0xFEE0)
+		default:
+			builder.WriteRune(r)
+		}
+	}
+	return builder.String()
 }
